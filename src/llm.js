@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto"
 import fs from "node:fs"
 import path from "node:path"
+import { z } from "zod"
 
 import {
   KYIV_BANK,
@@ -14,12 +15,70 @@ import {
 import { log, warn } from "./logger.js"
 
 export const MAX_NOTICE_CHARS = 16000
-const PROMPT_VERSION = 1
+const PROMPT_VERSION = 2
 const UNKNOWN = {
   status: "unknown",
   scope: "unknown",
   coverage: "unknown",
   evidence: "",
+}
+
+const noticeTextSchema = z
+  .string()
+  .max(MAX_NOTICE_CHARS)
+  .refine((text) => text.trim().length > 0)
+const noticeSchema = z.union([
+  z.string(),
+  z.object({ segments: z.array(z.object({ text: z.string() })) }),
+])
+const locationSchema = z
+  .object({
+    bank: z.enum(["left", "right"]),
+    district: z.string(),
+  })
+  .strict()
+const requestOptionsSchema = z.object({
+  model: z.string().trim().min(1),
+  timeoutMs: z.number().int().min(1).max(120000),
+  now: z.date(),
+})
+const modelResultSchema = z
+  .object({
+    status: z.enum(["affected", "not_affected", "unknown"]),
+    scope: z.enum(["city", "bank", "district", "unknown"]),
+    coverage: z.enum(["full", "partial", "none", "unknown"]),
+    evidence: z.string().max(MAX_NOTICE_CHARS),
+  })
+  .strict()
+const completionSchema = z.object({
+  choices: z
+    .array(
+      z.object({
+        finish_reason: z.literal("stop").optional(),
+        message: z.object({
+          content: z.string(),
+          refusal: z.null().optional(),
+          tool_calls: z.array(z.never()).optional(),
+        }),
+      })
+    )
+    .length(1),
+})
+
+function validateNotice(notice) {
+  const parsed = noticeSchema.safeParse(notice)
+  if (!parsed.success) {
+    throw new LlmError("Некоректна структура вхідного повідомлення LLM.")
+  }
+  const text =
+    typeof parsed.data === "string"
+      ? parsed.data
+      : parsed.data.segments.map(({ text }) => text).join("")
+  // Never truncate or normalize: this could lose exceptions or change quotes.
+  if (!noticeTextSchema.safeParse(text).success) {
+    throw new LlmError("Текст модалки порожній або перевищує ліміт LLM.")
+  }
+  return text
 }
 
 const DISTRICT_BANKS = {
@@ -59,7 +118,7 @@ function describeError(error) {
 }
 
 export function validateLocation(bank, district) {
-  const normalizedDistrict = String(district ?? "")
+  const normalizedDistrict = (typeof district === "string" ? district : "")
     .trim()
     .replace(/[’']/g, "ʼ")
     .replace(/\s+район$/iu, "")
@@ -79,6 +138,14 @@ export function validateLocation(bank, district) {
 }
 
 export function buildMessages(location, text, now = new Date()) {
+  if (
+    !locationSchema.safeParse(location).success ||
+    !z.date().safeParse(now).success
+  ) {
+    throw new LlmError("Некоректна територія або час у запиті LLM.")
+  }
+  const target = validateLocation(location.bank, location.district)
+  text = validateNotice(text)
   return [
     {
       role: "system",
@@ -89,6 +156,7 @@ status: "affected", "not_affected", or "unknown";
 scope: "city", "bank", "district", or "unknown";
 coverage: "full", "partial", "none", or "unknown";
 evidence: an exact, contiguous quote from the notice, or an empty string only for unknown.
+For affected use coverage "full"; for not_affected use coverage "none". Both require a known scope.
 "affected" requires an explicit CURRENT emergency or unscheduled outage applying to the entire target district,
 its entire bank, or all Kyiv. An explicit list containing the target district also qualifies.
 Left-bank districts: Дарницький, Деснянський, Дніпровський. All other Kyiv administrative districts are right-bank.
@@ -106,7 +174,7 @@ Never claim that a specific building is without power. Do not invent facts or us
       role: "user",
       content: JSON.stringify({
         city: "Київ",
-        ...location,
+        ...target,
         currentTimeKyiv: now.toLocaleString("uk-UA", { timeZone: "Europe/Kyiv" }),
         notices: text,
       }),
@@ -124,30 +192,38 @@ export function parseModelResponse(content, text) {
   } catch {
     throw new LlmError("LLM повернула текст, який не є коректним JSON.")
   }
+  const parsed = modelResultSchema.safeParse(result)
+  if (!parsed.success) {
+    throw new LlmError("Відповідь LLM не відповідає контракту JSON.")
+  }
+  result = parsed.data
   if (
-    !result ||
-    !["affected", "not_affected", "unknown"].includes(result.status) ||
-    !["city", "bank", "district", "unknown"].includes(result.scope) ||
-    !["full", "partial", "none", "unknown"].includes(result.coverage) ||
-    typeof result.evidence !== "string" ||
+    typeof text !== "string" ||
     (result.evidence !== "" && !text.includes(result.evidence)) ||
     (result.status !== "unknown" && !result.evidence.trim())
   ) {
     throw new LlmError("Некоректний формат або цитата у відповіді LLM.")
   }
+  return applyResultPolicy(result)
+}
+
+function applyResultPolicy(result) {
   if (
     result.status === "affected" &&
     (result.coverage !== "full" || result.scope === "unknown")
   ) {
+    warn("⚠️ Правила LLM відхилили непідтверджене охоплення території.")
     return { ...UNKNOWN }
   }
-  if (result.coverage === "partial") return { ...UNKNOWN }
-  return {
-    status: result.status,
-    scope: result.scope,
-    coverage: result.coverage,
-    evidence: result.evidence,
+  if (
+    result.coverage === "partial" ||
+    (result.status === "not_affected" &&
+      (result.coverage !== "none" || result.scope === "unknown"))
+  ) {
+    warn("⚠️ Правила LLM відхилили частковий або суперечливий висновок.")
+    return { ...UNKNOWN }
   }
+  return result
 }
 
 export async function analyzeEmergencyNotice(
@@ -166,7 +242,16 @@ export async function analyzeEmergencyNotice(
 ) {
   try {
     const location = validateLocation(bank, district)
-    if (!apiKey.trim()) throw new LlmError("Потрібно встановити LLM_API_KEY.")
+    if (!z.string().trim().min(1).safeParse(apiKey).success) {
+      throw new LlmError("Потрібно встановити LLM_API_KEY.")
+    }
+    const settings = requestOptionsSchema.safeParse({ model, timeoutMs, now })
+    if (!settings.success) {
+      throw new LlmError(
+        "Некоректний LLM_MODEL, LLM_TIMEOUT_MS або час перевірки."
+      )
+    }
+    model = settings.data.model
     let endpoint
     try {
       endpoint = new URL(`${baseUrl.replace(/\/+$/, "")}/chat/completions`)
@@ -180,14 +265,7 @@ export async function analyzeEmergencyNotice(
     ) {
       throw new LlmError("Некоректний LLM_BASE_URL.")
     }
-    const text = Array.isArray(notice?.segments)
-      ? notice.segments.map(({ text }) => text ?? "").join("")
-      : String(notice ?? "")
-    // Never truncate: omitted text could contain an exception or cancellation.
-    if (!text.trim() || text.length > MAX_NOTICE_CHARS) {
-      warn("⚠️ Текст модалки порожній або перевищує ліміт LLM; результат невизначений.")
-      return { ...UNKNOWN }
-    }
+    const text = validateNotice(notice)
 
     const key = createHash("sha256")
       .update(
@@ -258,7 +336,19 @@ export async function analyzeEmergencyNotice(
       if (signal.aborted) throw error
       throw new LlmError("API LLM повернув відповідь, яка не є коректним JSON.")
     }
-    const result = parseModelResponse(data?.choices?.[0]?.message?.content, text)
+    if (typeof data?.choices?.[0]?.message?.content !== "string") {
+      throw new LlmError("Немає текстової відповіді LLM.")
+    }
+    const completion = completionSchema.safeParse(data)
+    if (!completion.success) {
+      throw new LlmError(
+        "Некоректна, незавершена або відхилена відповідь API LLM."
+      )
+    }
+    const result = parseModelResponse(
+      completion.data.choices[0].message.content,
+      text
+    )
     if (result.status !== "unknown") {
       try {
         fs.mkdirSync(path.dirname(cacheFile), { recursive: true })

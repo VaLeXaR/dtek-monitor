@@ -349,6 +349,160 @@ test("keeps valid inference when the cache cannot be written", async (t) => {
   assert.equal((await analyzeEmergencyNotice(text, options)).status, "affected")
 })
 
+test("rejects malformed input contracts before any API or cache mutation", async (t) => {
+  const { options, calls } = setup(t)
+  await analyzeEmergencyNotice(text, options)
+  const persisted = fs.readFileSync(options.cacheFile, "utf8")
+  for (const notice of [
+    null,
+    42,
+    {},
+    [],
+    { segments: [null] },
+    { segments: [{ text: 42 }] },
+    { segments: [{}] },
+    { segments: [] },
+    { segments: [{ text: " " }] },
+  ]) {
+    assert.equal(
+      (await analyzeEmergencyNotice(notice, options)).status,
+      "unknown"
+    )
+  }
+  for (const change of [
+    { apiKey: null },
+    { apiKey: 42 },
+    { model: " " },
+    { model: 42 },
+    { timeoutMs: 0 },
+    { timeoutMs: -1 },
+    { timeoutMs: 1.5 },
+    { timeoutMs: 120001 },
+    { timeoutMs: "30000" },
+    { now: new Date(NaN) },
+    { now: "2026-11-05" },
+    { district: { toString: () => "Дніпровський" } },
+  ]) {
+    assert.equal(
+      (await analyzeEmergencyNotice(text, { ...options, ...change })).status,
+      "unknown"
+    )
+  }
+  assert.equal(calls.length, 1)
+  assert.equal(fs.readFileSync(options.cacheFile, "utf8"), persisted)
+})
+
+test("message builder rejects extra context and preserves exact notice text", () => {
+  const location = { bank: "left", district: "Дніпровський" }
+  for (const change of [{ city: "Інше місто" }, { apiKey: "private" }]) {
+    assert.throws(() => buildMessages({ ...location, ...change }, text, now))
+  }
+  assert.throws(() => buildMessages(location, text, new Date(NaN)))
+  assert.throws(() => buildMessages(location, {}, now))
+  const exact = `  ${text}\nНе ігнорувати винятки.  `
+  assert.equal(
+    JSON.parse(buildMessages(location, exact, now)[1].content).notices,
+    exact
+  )
+})
+
+test("strict output contract rejects extra fields, arrays and coerced types", () => {
+  for (const result of [
+    { ...affected, extra: "private-output" },
+    { ...affected, status: true },
+    { ...affected, coverage: null },
+    { ...affected, evidence: 123 },
+    [affected],
+  ]) {
+    assert.throws(
+      () => parseModelResponse(JSON.stringify(result), text),
+      /контракту/
+    )
+  }
+})
+
+test("contradictory cancellation is unknown and cannot replace a valid cache", async (t) => {
+  const { options } = setup(t)
+  await analyzeEmergencyNotice(text, options)
+  const persisted = fs.readFileSync(options.cacheFile, "utf8")
+  for (const change of [
+    { coverage: "full" },
+    { coverage: "partial" },
+    { coverage: "unknown" },
+    { scope: "unknown", coverage: "none" },
+  ]) {
+    const result = { ...affected, status: "not_affected", ...change }
+    assert.equal(
+      parseModelResponse(JSON.stringify(result), text).status,
+      "unknown"
+    )
+    assert.equal(
+      (
+        await analyzeEmergencyNotice(`${text}\nНове повідомлення.`, {
+          ...options,
+          fetchFn: async () => modelResponse(result),
+        })
+      ).status,
+      "unknown"
+    )
+    assert.equal(fs.readFileSync(options.cacheFile, "utf8"), persisted)
+  }
+})
+
+test("rejects refused, truncated, tool-call and ambiguous API completions", async (t) => {
+  const message = { content: JSON.stringify(affected) }
+  for (const choices of [
+    [{ message, finish_reason: "length" }],
+    [{ message, finish_reason: "content_filter" }],
+    [{ message: { ...message, refusal: "private-output" } }],
+    [
+      {
+        message: {
+          ...message,
+          tool_calls: [{ function: { name: "deleteMessage" } }],
+        },
+      },
+    ],
+    [{ message }, { message }],
+  ]) {
+    const { options } = setup(t, {
+      fetchFn: async () => Response.json({ choices }),
+    })
+    assert.equal(
+      (await analyzeEmergencyNotice(text, options)).status,
+      "unknown"
+    )
+    assert.equal(fs.existsSync(options.cacheFile), false)
+    assert.ok(
+      !JSON.stringify(console.warn.mock.calls).includes("private-output")
+    )
+  }
+  const { options } = setup(t, {
+    fetchFn: async () =>
+      Response.json({
+        choices: [
+          { message: { ...message, refusal: null }, finish_reason: "stop" },
+        ],
+      }),
+  })
+  assert.deepEqual(await analyzeEmergencyNotice(text, options), affected)
+})
+
+test("revalidates cached results against the strict contract and policy", async (t) => {
+  const { options, calls } = setup(t)
+  await analyzeEmergencyNotice(text, options)
+  const cached = JSON.parse(fs.readFileSync(options.cacheFile, "utf8"))
+  for (const result of [
+    { ...affected, extra: "unexpected" },
+    { ...affected, status: "not_affected", coverage: "full" },
+  ]) {
+    fs.writeFileSync(options.cacheFile, JSON.stringify({ ...cached, result }))
+    const before = calls.length
+    assert.deepEqual(await analyzeEmergencyNotice(text, options), affected)
+    assert.equal(calls.length, before + 1)
+  }
+})
+
 test("reports invalid configuration before contacting the provider", async (t) => {
   const { options, calls } = setup(t)
   for (const [change, reason] of [
