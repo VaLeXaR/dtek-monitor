@@ -44,6 +44,7 @@ function setup(t, overrides = {}) {
       calls.push({ url, request })
       return modelResponse(affected)
     },
+    sleepFn: async () => {},
     ...overrides,
   }
   return { options, calls }
@@ -266,11 +267,11 @@ test("falls back once when JSON mode is unsupported", async (t) => {
   assert.equal((await analyzeEmergencyNotice(text, options)).status, "affected")
   assert.equal(requests.length, 2)
   assert.equal(JSON.parse(requests[1].body).response_format, undefined)
-  assert.equal(requests[0].signal, requests[1].signal)
+  assert.notEqual(requests[0].signal, requests[1].signal)
 })
 
 for (const status of [400, 401, 429, 500, 503]) {
-  test(`returns unknown without retrying HTTP ${status} and never logs secrets`, async (t) => {
+  test(`returns unknown after three attempts on HTTP ${status} and never logs secrets`, async (t) => {
     let count = 0
     const { options } = setup(t, {
       fetchFn: async () => {
@@ -279,7 +280,12 @@ for (const status of [400, 401, 429, 500, 503]) {
       },
     })
     assert.equal((await analyzeEmergencyNotice(text, options)).status, "unknown")
-    assert.equal(count, 1)
+    assert.equal(count, 3)
+    assert.equal(console.warn.mock.callCount(), 1)
+    assert.match(
+      console.warn.mock.calls[0].arguments[1],
+      /Не отримано результату за 3 спроби/,
+    )
     const logs = [...console.log.mock.calls, ...console.warn.mock.calls]
     assert.ok(!JSON.stringify(logs).includes(options.apiKey))
     assert.equal(fs.existsSync(options.cacheFile), false)
