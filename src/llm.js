@@ -99,6 +99,18 @@ const DISTRICT_BANKS = {
 // Only messages constructed here are safe to log. Provider errors may echo secrets.
 class LlmError extends Error {}
 
+class LlmHttpError extends LlmError {
+  constructor(status, hint) {
+    super(`LLM повернула HTTP ${status}. ${hint}`)
+    this.status = status
+  }
+
+  get retryable() {
+    const { status } = this
+    return status === 408 || status === 429 || (status >= 500 && status < 600)
+  }
+}
+
 function describeError(error) {
   if (error instanceof LlmError) return error.message
   if (["TimeoutError", "AbortError"].includes(error?.name)) {
@@ -251,8 +263,9 @@ export function requestNoticeDecision(call, text, { timeoutMs, sleepFn }) {
           404: "Перевірте LLM_BASE_URL і доступність LLM_MODEL.",
           429: "Перевищено квоту або ліміт запитів; перевірте ліміти та білінг провайдера.",
         }
-        throw new LlmError(
-          `LLM повернула HTTP ${response.status}. ${hints[response.status] || "API провайдера тимчасово недоступний."}`,
+        throw new LlmHttpError(
+          response.status,
+          hints[response.status] || "Перевірте стан API провайдера.",
         )
       }
       let data
@@ -284,8 +297,14 @@ export function requestNoticeDecision(call, text, { timeoutMs, sleepFn }) {
       }
       return decision
     },
-    { maxAttempts: MAX_LLM_ATTEMPTS, sleepFn },
+    {
+      maxAttempts: MAX_LLM_ATTEMPTS,
+      shouldRetry: (error) => !(error instanceof LlmHttpError) || error.retryable,
+      sleepFn,
+    },
   ).catch((error) => {
+    if (error instanceof LlmHttpError && !error.retryable) throw error
+
     throw new LlmError(
       `Не отримано результату за ${MAX_LLM_ATTEMPTS} спроби. ${describeError(error)} Наступна перевірка LLM відбудеться під час нового прогону.`,
     )

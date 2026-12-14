@@ -270,8 +270,17 @@ test("falls back once when JSON mode is unsupported", async (t) => {
   assert.notEqual(requests[0].signal, requests[1].signal)
 })
 
-for (const status of [400, 401, 429, 500, 503]) {
-  test(`returns unknown after three attempts on HTTP ${status} and never logs secrets`, async (t) => {
+for (const [status, expectedAttempts] of [
+  [400, 1],
+  [401, 1],
+  [403, 1],
+  [404, 1],
+  [408, 3],
+  [429, 3],
+  [500, 3],
+  [503, 3],
+]) {
+  test(`returns unknown after ${expectedAttempts} request(s) on HTTP ${status} and never logs secrets`, async (t) => {
     let count = 0
     const { options } = setup(t, {
       fetchFn: async () => {
@@ -280,11 +289,13 @@ for (const status of [400, 401, 429, 500, 503]) {
       },
     })
     assert.equal((await analyzeEmergencyNotice(text, options)).status, "unknown")
-    assert.equal(count, 3)
+    assert.equal(count, expectedAttempts)
     assert.equal(console.warn.mock.callCount(), 1)
-    assert.match(
-      console.warn.mock.calls[0].arguments[1],
-      /Не отримано результату за 3 спроби/,
+    const warning = console.warn.mock.calls[0].arguments[1]
+    assert.match(warning, new RegExp(`HTTP ${status}`))
+    assert.equal(
+      warning.includes("Не отримано результату за 3 спроби"),
+      expectedAttempts === 3,
     )
     const logs = [...console.log.mock.calls, ...console.warn.mock.calls]
     assert.ok(!JSON.stringify(logs).includes(options.apiKey))
